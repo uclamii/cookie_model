@@ -46,7 +46,7 @@ def main(
     run_name, estimator_name = find_best_model(
         experiment_name,
         metric_name,
-        mode,
+        mode=mode,
     )
     model_name = f"{estimator_name}_{outcome}"
     model = mlflow_load_model(experiment_name, run_name, model_name)
