@@ -11,10 +11,10 @@ import mlflow
 import pandas as pd
 import os
 
-from adult_income.constants import mlflow_models_data
-from adult_income.config import PROCESSED_DATA_DIR_INFER
-from adult_income.functions import mlflow_load_model
-from adult_income.constants import databricks_username
+from core.constants import mlflow_models_data
+from core.config import PROCESSED_DATA_DIR_INFER
+from core.functions import mlflow_load_model
+from core.constants import databricks_username, target_outcome
 
 app = typer.Typer()
 
@@ -45,8 +45,7 @@ def find_best_model(
     :raises ValueError: If the experiment does not exist or has no runs.
     """
     # Get experiment by name
-    if mlruns_location is None:
-        abs_mlflow_data = os.path.abspath(mlflow_models_data)
+    abs_mlflow_data = os.path.abspath(mlruns_location or mlflow_models_data)
 
     if databricks:
         mlflow.set_tracking_uri("databricks")
@@ -76,6 +75,14 @@ def find_best_model(
     )
     if runs.empty:
         raise ValueError(f"No runs found for experiment '{experiment_name}'")
+
+    # Retraining creates a new run under the same name; only the newest run per
+    # name is a candidate, so stale models from earlier data can't win.
+    runs = (
+        runs.sort_values("start_time", ascending=False)
+        .drop_duplicates(subset="tags.mlflow.runName", keep="first")
+        .sort_values(f"metrics.{metric_name}", ascending=(mode != "max"))
+    )
     # Return the run ID with the best performance metric
     best_run = runs.iloc[0]  # Get the best run
     best_run_id = runs.iloc[0]["run_id"]
@@ -95,8 +102,8 @@ def main(
     # ---- REPLACE DEFAULT PATHS AS APPROPRIATE ----
     input_data_file: Path = PROCESSED_DATA_DIR_INFER / "X.parquet",
     predictions_path: Path = "predictions.csv",
-    outcome: str = "outcome",
-    metric_name: str = "valid AUC ROC",  # Metric to select the best model
+    outcome: str = target_outcome,
+    metric_name: str = "valid Average Precision",  # Metric to select the best model
     mode: str = "max",  # max for metrics where higher is better, min otherwise
     databricks: bool = False,
     # -----------------------------------------

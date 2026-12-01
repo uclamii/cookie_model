@@ -51,13 +51,15 @@ def main(
     os.makedirs(os.path.dirname(output_data_file), exist_ok=True)
 
     ## Save Parquet file
-    df.to_parquet(output_data_file, index=False)
+    # Keep census_id (set as the index above) so rows stay traceable and the
+    # id is not replaced by a positional "index" column downstream
+    df.to_parquet(output_data_file, index=True)
     typer.echo(f"Saved dataset to {output_data_file}")
 
     ## Optionally save CSV backup
     if csv_backup:
         csv_path = os.path.splitext(output_data_file)[0] + ".csv"
-        df.to_csv(csv_path, index=False)
+        df.to_csv(csv_path, index=True)
         typer.echo(f"Saved CSV backup to {csv_path}")
 
     typer.echo("Data generation complete.")

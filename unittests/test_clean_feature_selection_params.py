@@ -2,7 +2,7 @@ from sklearn.feature_selection import RFE
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 
-from adult_income.functions import clean_feature_selection_params
+from core.functions import clean_feature_selection_params
 
 
 def test_clean_feature_selection_params_with_rfe():

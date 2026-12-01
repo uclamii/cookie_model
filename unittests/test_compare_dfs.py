@@ -1,5 +1,5 @@
 import pandas as pd
-from adult_income.functions import compare_dataframes
+from core.functions import compare_dataframes
 
 # Helper function to capture print output
 from io import StringIO

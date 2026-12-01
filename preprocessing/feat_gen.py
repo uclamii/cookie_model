@@ -7,9 +7,9 @@ import pandas as pd
 import numpy as np
 import typer
 
-from adult_income.functions import mlflow_dumpArtifact, mlflow_loadArtifact
+from core.functions import mlflow_dumpArtifact, mlflow_loadArtifact
 
-from adult_income.constants import (
+from core.constants import (
     var_index,
     exp_artifact_name,
     preproc_run_name,

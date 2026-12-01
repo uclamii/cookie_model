@@ -1,4 +1,4 @@
-from adult_income.functions import top_n
+from core.functions import top_n
 import pandas as pd
 
 

@@ -19,11 +19,11 @@ from sklearn.ensemble import RandomForestClassifier
 from xgboost import XGBClassifier
 from catboost import CatBoostClassifier
 
-from adult_income.constants import (
+from core.constants import (
     exp_artifact_name,
     preproc_run_name,
 )
-from adult_income.functions import mlflow_loadArtifact
+from core.functions import mlflow_loadArtifact
 
 # Load environment variables from .env file if it exists
 load_dotenv()
@@ -54,6 +54,36 @@ features_path = PROCESSED_DATA_DIR / "X.parquet"
 rstate = 222  # random state for reproducibility
 threshold_target_metric = "precision"  # target metric for threshold optimization
 target_precision = 0.5  # target precision for threshold optimization
+
+################################################################################
+########################### Training Settings ##################################
+################################################################################
+# Project-specific training choices live here so that modeling/train.py and
+# modeling/evaluation.py do not need to be edited for each new project.
+
+# Columns used to stratify the train/valid/test split (in addition to y when
+# `stratify_y` is True). Use [] to stratify on y only.
+stratify_cols = ["race"]
+stratify_y = True
+
+# K-fold cross-validation instead of a train/valid/test split. When True,
+# metrics are reported as "K-Fold <metric>" instead of "valid <metric>", so
+# update SELECT_METRIC in the Makefile to match.
+use_kfold = False
+
+# Calibrate predicted probabilities after training.
+calibrate = True
+
+# In modeling/evaluation.py, search for the threshold that reaches
+# `target_precision` on the validation set. Set False to keep the threshold
+# chosen during training.
+optimize_threshold = True
+
+# Features removed for "<pipeline>_ablation" pipeline types (for example
+# "orig_ablation"). Ablation runs are logged to the "<outcome>_ablation_model"
+# MLflow experiment so they never compete with the main models when the best
+# model is selected. Typical use: sensitive attributes for fairness audits.
+ablation_features = ["race", "sex"]
 
 sampler_definitions = {
     "None": None,

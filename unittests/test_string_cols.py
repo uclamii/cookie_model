@@ -1,4 +1,4 @@
-from adult_income.functions import clean_dataframe
+from core.functions import clean_dataframe
 import pandas as pd
 
 

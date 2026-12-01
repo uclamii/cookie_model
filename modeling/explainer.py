@@ -5,17 +5,21 @@
 # Import standard libraries, third-party tools, and custom modules for data
 # processing, modeling, and SHAP analysis
 import typer
-import shap
-from adult_income.functions import (
+import pandas as pd
+from core.functions import (
     mlflow_load_model,
     mlflow_dumpArtifact,
+    get_model_pipeline,
+    build_shap_explainer,
 )
+from core.config import features_path as default_features_path, rstate
 
-from adult_income.modeling.predict import find_best_model
-from adult_income.constants import (
+from modeling.predict import find_best_model
+from core.constants import (
     shap_artifact_name,
     shap_artifacts_data,
     shap_run_name,
+    target_outcome,
 )
 
 app = typer.Typer()
@@ -24,8 +28,10 @@ app = typer.Typer()
 @app.command()
 def main(
     # ---- REPLACE DEFAULT PATHS AS APPROPRIATE ----
-    outcome: str = "default_outcome",
-    metric_name: str = "valid AUC ROC",  # Metric to select the best model
+    features_path: str = str(default_features_path),  # background data for SHAP
+    outcome: str = target_outcome,
+    metric_name: str = "valid Average Precision",  # Metric to select the best model
+    background_size: int = 100,  # rows sampled as SHAP background data
     mode: str = "max",  # max for metrics where higher is better, min otherwise
     # -----------------------------------------
 ):
@@ -54,23 +60,33 @@ def main(
     ################################################################################
     # STEP 4: Extract the Complete Pipeline from the Trained Model
     ################################################################################
-    # Retrieve the full preprocessing and modeling pipeline from the model object
+    # Works for calibrated (CalibratedClassifierCV-wrapped) and uncalibrated
+    # models alike
 
-    pipeline = model.estimator.estimator
+    pipeline = get_model_pipeline(model)
 
     ################################################################################
-    # STEP 5: Isolate the Final Classifier from the Pipeline
+    # STEP 5: Isolate the Final Classifier and Build Background Data
     ################################################################################
-    # Extract the last step (classifier) from the pipeline for SHAP analysis
+    # The explainer operates on transformed features (after preprocessing and
+    # feature selection), matching how explanations_*.py call it.
 
-    final_model = pipeline[-1]  # Adjust if key is different
+    final_model = pipeline[-1]
+
+    X = pd.read_parquet(features_path)
+    X_background = X.sample(n=min(background_size, len(X)), random_state=rstate)
+    X_background = model.get_preprocessing_and_feature_selection_pipeline().transform(
+        X_background
+    )
 
     ################################################################################
     # STEP 6: Create SHAP Explainer for Model Interpretability
     ################################################################################
-    # Initialize SHAP explainer using the final classifier
+    # TreeExplainer for tree ensembles, LinearExplainer for linear models, and
+    # a model-agnostic explainer otherwise (see core.functions)
 
-    explainer = shap.TreeExplainer(final_model)
+    explainer = build_shap_explainer(final_model, X_background)
+    print(f"Using {type(explainer).__name__} for {type(final_model).__name__}")
 
     ################################################################################
     # STEP 7: Persist SHAP Explainer for Future Use

@@ -63,59 +63,112 @@ This repository provides a reusable, cookie-cutter-style template for developing
 
 ## Installation
 
+Supported Python versions: **3.11 and 3.12**. (The pinned CatBoost/XGBoost
+stack does not build on 3.13 yet.)
+
 ```bash
-pip install -r requirements.txt
+make init_config        # set project name, Python version, env names, outcome(s)
+make setup_dir_venv     # create folders, print conda command, create venv
+source <venv>/bin/activate
+make requirements       # runtime dependencies (installs this repo with -e .)
+make requirements_dev   # pytest, black, nbstripout + git hooks
+make test               # run the unit tests
 ```
 
-### Important Setup Instructions
-To use this cookie-cutter template with editable modules:
+`setup.py` already makes `core`, `preprocessing` and `modeling` importable, so
+scripts can be run from the repository root with `python modeling/train.py ...`
+or through the Make targets.
 
-  Ensure you have a `setup.py` in the root directory of the project. Example:
+## Quick Start
 
-  ```python
-  # setup.py
-  from setuptools import find_packages, setup
-  
-  setup(
-      name='src',
-      packages=find_packages(),
-      version='0.1.0',
-      description='cookie-cutter data science re-adapted to be used with the `model-tuner`, `eda-toolkit`, and `equiboots` Python libraries.',
-      author='Leonid Shpaner, Arthur Funnell, Panayiotis Petousis, UCLA CTSI',
-      license='MIT',
-  )
-  ```
+```bash
+make preproc_train_eval          # preprocess, train and evaluate every model
+make model_explaining_training   # SHAP explainer + per-row explanations
+make preproc_pipeline_inf predict
+make help                        # list documented targets
+make mlflow_ui                   # browse runs at http://localhost:5501
+```
+
+## Configuring a New Project
+
+1. `make init_config` updates the Makefile GLOBALS and `target_outcome` in
+   `core/constants.py`.
+2. Edit the **Training Settings** block in `core/config.py`. These replace
+   values that used to be hard-coded in `modeling/train.py`:
+
+   | Setting | What it controls |
+   |---|---|
+   | `stratify_cols` | Extra columns to stratify the split on (`[]` for y only) |
+   | `use_kfold` | K-fold CV instead of train/valid/test. Set `SELECT_METRIC = K-Fold Average Precision` in the Makefile to match |
+   | `calibrate` | Probability calibration after training |
+   | `optimize_threshold` | Tune the threshold for `target_precision` during evaluation |
+   | `ablation_features` | Features dropped for `*_ablation` pipelines |
+
+3. Update `categorical_cols`, the pipelines and the model grids in
+   `core/config.py`, and the preprocessing in `preprocessing/`.
+
+Labels are saved per outcome as `data/processed/y_<outcome>.parquet`, so
+`OUTCOMES` in the Makefile can list several targets.
+
+## Feature Ablation (fairness checks)
+
+`make ablation` retrains `ABLATION_MODELS` on `ABLATION_PIPELINES` (default
+`cat` on `orig_ablation`) without the columns in `ablation_features`. Any
+pipeline name with an `_ablation` suffix reuses the base pipeline. Ablation
+runs are logged to the `<outcome>_ablation_model` MLflow experiment, so they
+never compete with the main models when the best model is picked for
+explanations or predictions.
+
+## Re-training
+
+Each training run starts a new MLflow run under the same name. Evaluation,
+explanations and prediction always use the newest run per name, so re-running
+`make train_*` after the data or grid changes is safe.
+
+## Reporting Helpers
+
+`core/functions.py` includes `evaluate_kfold_oof`, `bootstrap_metric_ci` and
+`build_multimodel_performance_table` for point estimates with 95% bootstrap
+confidence intervals. `core/model_registry.py` loads any trained model from
+`mlruns/` by name (`available()`, `rank()`, `load()`, `load_all()`) without
+hard-coded run ids.
+
+## Notebooks
+
+`make requirements_dev` installs an nbstripout filter and a pre-commit hook so
+notebook outputs are not committed. CI (`.github/workflows/`) runs the unit
+tests and checks that notebooks carry no outputs.
 
 Project Organization
 -------------------------
 
     ├── LICENSE
-    ├── Makefile           <- Makefile with commands like `make data` or `make train`
-    ├── README.md          <- The top-level README for developers using this project.
-    ├── data
-    │   ├── external       <- Data from third party sources.
-    │   ├── interim        <- Intermediate data that has been transformed.
-    │   ├── processed      <- The final, canonical data sets for modeling.
-    │   └── raw            <- The original, immutable data dump.
-    │
-    ├── docs               <- A default Sphinx project; see sphinx-doc.org for details
-    │
-    ├── models             <- Trained and serialized models, model predictions, or model summaries
-    │
-    ├── notebooks          <- Jupyter notebooks. Naming convention is a number (for ordering),
-    │                         the creator's initials, and a short `-` delimited description, e.g.
+    ├── Makefile           <- `make help` lists the documented targets
+    ├── README.md
+    ├── core
+    │   ├── config.py      <- paths, training settings, pipelines, model grids
+    │   ├── constants.py   <- MLflow paths, column names, target_outcome
+    │   ├── functions.py   <- shared helpers (MLflow I/O, metrics, plots, SHAP)
+    │   └── model_registry.py <- load trained models from mlruns/ by name
+    ├── preprocessing      <- data_gen.py, preprocessing.py, feat_gen.py
+    ├── modeling           <- train, evaluation, explainer, explanations, predict
+    ├── scripts
+    │   └── init_config.py <- used by `make init_config`
+    ├── unittests          <- pytest suite (`make test`)
+    ├── data               <- external / interim / processed / raw (git-ignored)
+    ├── models             <- training and evaluation logs (git-ignored)
+    ├── mlruns             <- MLflow tracking store (git-ignored)
+    ├── docs               <- Sphinx project
+    ├── notebooks          <- Jupyter notebooks. Naming convention is a number
+    │                         (for ordering), the creator's initials, and a short
+    │                         `-` delimited description, e.g.
     │                         `1.0-jqp-initial-data-exploration`.
-    │
-    ├── references         <- Data dictionaries, manuals, and all other explanatory materials.
-    │
-    ├── reports            <- Generated analysis as HTML, PDF, LaTeX, etc.
-    │   └── figures        <- Generated graphics and figures to be used in reporting
-    │
-    ├── requirements.txt   <- The requirements file for reproducing the analysis environment, e.g.
-    │                         generated with `pip freeze > requirements.txt`
-    │
-    ├── setup.py           <- makes project pip installable (pip install -e .) so src can be imported
-    └── 
+    ├── references         <- Data dictionaries, manuals, and other materials
+    ├── reports
+    │   └── figures
+    ├── requirements.txt   <- runtime dependencies
+    ├── requirements-dev.txt <- tests, formatting, notebook hooks
+    └── setup.py           <- makes core/preprocessing/modeling importable
 
 
 --------

@@ -10,6 +10,7 @@ import mlflow
 from mlflow.tracking import MlflowClient
 import pickle
 import os
+from sklearn.base import clone
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OneHotEncoder
@@ -29,12 +30,14 @@ from sklearn.metrics import (
     precision_score,
     average_precision_score,
     precision_recall_curve,
+    f1_score,
 )
+from sklearn.model_selection import StratifiedKFold
 
 from sklearn.calibration import calibration_curve
 from tqdm import tqdm
 
-from adult_income.constants import (
+from core.constants import (
     mlflow_artifacts_data,
     mlflow_models_data,
     databricks_username,
@@ -73,7 +76,7 @@ def clean_dataframe(df, cols_with_thousand_separators=None):
         None: np.nan,
         "": np.nan,
         "-{2,}": np.nan,
-        "\.{2,}": np.nan,
+        r"\.{2,}": np.nan,
     }
 
     for col in tqdm(df.columns, desc="Replacing values in columns"):
@@ -182,6 +185,137 @@ def adjust_preprocessing_pipeline(
         ]
 
     return pipeline_steps
+
+
+################################################################################
+############################ Feature Ablation ##################################
+################################################################################
+
+ABLATION_SUFFIX = "_ablation"
+
+
+def resolve_pipeline_type(pipeline_type):
+    """
+    Split a pipeline type into its base pipeline and an ablation flag.
+
+    "orig_ablation" -> ("orig", True); "smote_rfe" -> ("smote_rfe", False).
+    """
+    if pipeline_type.endswith(ABLATION_SUFFIX):
+        return pipeline_type[: -len(ABLATION_SUFFIX)], True
+    return pipeline_type, False
+
+
+def experiment_name_for(outcome, ablation=False):
+    """
+    MLflow experiment that holds the models for an outcome. Ablation runs go to
+    a separate experiment so best-model selection only sees the main models.
+    """
+    return f"{outcome}_ablation_model" if ablation else f"{outcome}_model"
+
+
+def drop_features_from_preprocessor(pipeline_steps, drop_cols):
+    """
+    Return a copy of ``pipeline_steps`` where every ColumnTransformer ignores
+    ``drop_cols``. The remainder is set to "drop" so the removed columns are not
+    passed through. X itself is left intact, so the columns can still be used
+    for stratification.
+    """
+    drop_cols = set(drop_cols)
+    adjusted = []
+    for name, step in pipeline_steps:
+        if isinstance(step, ColumnTransformer):
+            step = clone(step)
+            step.transformers = [
+                (t_name, transformer, [c for c in cols if c not in drop_cols])
+                for t_name, transformer, cols in step.transformers
+            ]
+            step.remainder = "drop"
+        adjusted.append((name, step))
+    return adjusted
+
+
+################################################################################
+############################## SHAP Helpers ####################################
+################################################################################
+
+
+def get_model_pipeline(model):
+    """
+    Return the fitted sklearn Pipeline inside a model_tuner Model, whether or
+    not the model was calibrated. Uncalibrated models expose the pipeline
+    directly (``model.estimator``). Calibrated models wrap it in a
+    CalibratedClassifierCV, and on scikit-learn >= 1.6 also in a
+    FrozenEstimator, so the pipeline is found by following ``.estimator``.
+    """
+    est = model.estimator
+    for _ in range(4):
+        if isinstance(est, Pipeline):
+            return est
+        est = getattr(est, "estimator", None)
+        if est is None:
+            break
+    raise TypeError(
+        f"Could not find a Pipeline inside model.estimator "
+        f"({type(model.estimator).__name__})"
+    )
+
+
+class PositiveClassProba:
+    """
+    Picklable callable returning P(y=1) for a classifier, used by model-agnostic
+    SHAP explainers. A lambda cannot be pickled into MLflow artifacts.
+    """
+
+    def __init__(self, clf):
+        self.clf = clf
+
+    def __call__(self, X):
+        return self.clf.predict_proba(X)[:, 1]
+
+
+def is_tree_model(clf):
+    """True for estimators that shap.TreeExplainer supports."""
+    module = type(clf).__module__
+    name = type(clf).__name__
+    if module.startswith(("xgboost", "catboost", "lightgbm", "sklearn.tree")):
+        return True
+    if module.startswith("sklearn.ensemble"):
+        return any(tag in name for tag in ("Forest", "Trees", "GradientBoosting"))
+    return False
+
+
+def build_shap_explainer(clf, background):
+    """
+    Pick a SHAP explainer that suits the final classifier:
+
+    - tree ensembles (RF, XGBoost, CatBoost, LightGBM): TreeExplainer
+    - linear models with ``coef_`` (e.g., LogisticRegression): LinearExplainer
+    - anything else (SVM, MLP, ...): model-agnostic explainer on P(y=1)
+
+    ``background`` is a sample of the transformed feature matrix (the output of
+    the preprocessing and feature-selection steps), used by the non-tree
+    explainers.
+    """
+    import shap
+
+    if is_tree_model(clf):
+        return shap.TreeExplainer(clf)
+    if hasattr(clf, "coef_"):
+        return shap.LinearExplainer(clf, background)
+    return shap.Explainer(PositiveClassProba(clf), background)
+
+
+def positive_class_shap_values(shap_values):
+    """
+    Return a 2-D (n_samples, n_features) array of SHAP values for the positive
+    class. Some explainers (e.g., TreeExplainer on RandomForest) return one set
+    of values per class with shape (n_samples, n_features, n_classes).
+    """
+    values = getattr(shap_values, "values", shap_values)
+    values = np.asarray(values)
+    if values.ndim == 3:
+        values = values[:, :, 1]
+    return values
 
 
 ################################################################################
@@ -1667,10 +1801,18 @@ def mlflow_log_parameters_model(
     model=None,
     databricks=False,
     hyperparam_dict=None,
+    new_run=None,
 ):
     """
     Log model-specific parameters, hyperparameters from a dictionary, and the
     trained model under a single MLflow run in mlruns/modeling.
+
+    A fresh training run (``hyperparam_dict`` given) starts a NEW MLflow run
+    with the same run name, because MLflow refuses to overwrite a logged
+    parameter with a different value; re-running `make train_*` after the data
+    or grid changed used to fail here. Later steps (evaluation, calibrating a
+    pretrained model) find the newest run by name and update it in place.
+    Pass ``new_run`` to override.
 
     Args:
         model_type: Type of the model (e.g., 'lr', 'rf', 'xgb', 'cat').
@@ -1695,11 +1837,20 @@ def mlflow_log_parameters_model(
 
     # Set or create the experiment_id for the model and parameters
     experiment_id = set_or_create_experiment(experiment_name, databricks=databricks)
-    run_id = get_run_id_by_name(experiment_name, run_name, databricks=databricks)
+    if new_run is None:
+        new_run = hyperparam_dict is not None
+
+    if new_run:
+        run_id = None
+        run_kwargs = {"run_name": run_name}
+    else:
+        run_id = get_run_id_by_name(experiment_name, run_name, databricks=databricks)
+        run_kwargs = {"run_id": run_id}
 
     print(f"Experiment_ID for model {model_type} and parameters: {experiment_id}")
 
-    with mlflow.start_run(experiment_id=experiment_id, run_id=run_id) as run:
+    with mlflow.start_run(experiment_id=experiment_id, **run_kwargs) as run:
+        run_id = run.info.run_id
         print(f"experiment_id={experiment_id}, run_id={run_id}")
 
         # Log parameters under the active run
@@ -1962,3 +2113,254 @@ def return_best_model(outcome, metric, mlruns_location=None, databricks=False):
         )
 
     return best_model
+
+
+################################################################################
+################## Out-of-Fold Predictions and Bootstrap CIs ###################
+################################################################################
+# Ported from circ_milan. Use these to report point estimates with 95%
+# bootstrap confidence intervals, for example in the paper's performance table.
+
+
+def evaluate_kfold_oof(
+    model,
+    X,
+    y,
+    threshold=0.5,
+    n_splits=10,
+    shuffle=True,
+    random_state=222,
+):
+    """
+    Generate out-of-fold true labels, predicted probabilities and
+    threshold-based predictions for CV-consistent evaluation.
+
+    ``model`` is a model_tuner Model (its ``estimator`` is cloned and refit in
+    each fold) or any sklearn classifier with ``predict_proba``.
+
+    Returns pandas Series with the original index preserved so that downstream
+    bootstrap resampling by index remains valid.
+    """
+    if not isinstance(threshold, (float, int)):
+        raise TypeError("threshold must be a scalar float.")
+
+    estimator = getattr(model, "estimator", model)
+    if not hasattr(estimator, "predict_proba"):
+        raise ValueError("Model must implement predict_proba().")
+
+    y_vec = y.squeeze()
+
+    cv = StratifiedKFold(
+        n_splits=n_splits,
+        shuffle=shuffle,
+        random_state=random_state,
+    )
+
+    y_true_oof = pd.Series(0, index=y_vec.index, dtype=int)
+    y_prob_oof = pd.Series(np.nan, index=y_vec.index, dtype=float)
+    y_pred_oof = pd.Series(0, index=y_vec.index, dtype=int)
+
+    for train_idx, test_idx in cv.split(X, y_vec):
+        fold_model = clone(estimator)
+        fold_model.fit(X.iloc[train_idx], y_vec.iloc[train_idx])
+
+        probas = fold_model.predict_proba(X.iloc[test_idx])[:, 1]
+
+        y_prob_oof.iloc[test_idx] = probas
+        y_pred_oof.iloc[test_idx] = (probas >= threshold).astype(int)
+        y_true_oof.iloc[test_idx] = y_vec.iloc[test_idx].to_numpy()
+
+    return {
+        "y_true_oof": y_true_oof,
+        "y_prob_oof": y_prob_oof,
+        "y_pred_oof": y_pred_oof,
+        "threshold": threshold,
+    }
+
+
+def specificity_score(y_true, y_pred):
+    """True negative rate, TN / (TN + FP)."""
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    return tn / (tn + fp) if (tn + fp) else 0.0
+
+
+def _metric_precision(yt, yp, yhat):
+    return precision_score(yt, yhat, zero_division=0)
+
+
+def _metric_average_precision(yt, yp, yhat):
+    return average_precision_score(yt, yp)
+
+
+def _metric_recall(yt, yp, yhat):
+    return recall_score(yt, yhat, zero_division=0)
+
+
+def _metric_specificity(yt, yp, yhat):
+    return specificity_score(yt, yhat)
+
+
+def _metric_f1(yt, yp, yhat):
+    return f1_score(yt, yhat, zero_division=0)
+
+
+def _metric_roc_auc(yt, yp, yhat):
+    return roc_auc_score(yt, yp)
+
+
+def _metric_brier_score(yt, yp, yhat):
+    return brier_score_loss(yt, yp)
+
+
+def get_metric_registry():
+    """
+    Map metric names to callables with signature ``fn(y_true, y_prob, y_pred)``.
+    """
+    return {
+        "precision": _metric_precision,
+        "average_precision": _metric_average_precision,
+        "recall": _metric_recall,
+        "specificity": _metric_specificity,
+        "f1": _metric_f1,
+        "roc_auc": _metric_roc_auc,
+        "brier_score": _metric_brier_score,
+    }
+
+
+def bootstrap_metric_ci(
+    y_true,
+    y_prob,
+    y_pred,
+    metric,
+    n_bootstrap=1000,
+    rng=None,
+    pbar=None,
+    metric_registry=None,
+    ci=95,
+):
+    """
+    Percentile bootstrap confidence interval for one metric.
+
+    Returns ``np.array([low, high])``.
+    """
+    metric_registry = metric_registry or get_metric_registry()
+    rng = rng if rng is not None else np.random.default_rng()
+    metric_fn = metric_registry[metric]
+
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob)
+    y_pred = np.asarray(y_pred)
+    n = len(y_true)
+
+    scores = np.empty(n_bootstrap, dtype=float)
+    for i in range(n_bootstrap):
+        idx = rng.integers(0, n, size=n)
+        try:
+            scores[i] = metric_fn(y_true[idx], y_prob[idx], y_pred[idx])
+        except ValueError:
+            # e.g. ROC AUC when a resample contains a single class
+            scores[i] = np.nan
+        if pbar is not None:
+            pbar.update(1)
+
+    tail = (100 - ci) / 2
+    return np.nanpercentile(scores, [tail, 100 - tail])
+
+
+def evaluate_model_performance(
+    y_true_oof,
+    y_prob_oof,
+    y_pred_oof,
+    metrics,
+    n_bootstrap=1000,
+    rng=None,
+    pbar=None,
+    metric_registry=None,
+):
+    """
+    Point estimate and 95% bootstrap CI for each metric, as a list of rows.
+    """
+    metric_registry = metric_registry or get_metric_registry()
+    rng = rng if rng is not None else np.random.default_rng()
+
+    y_true = np.asarray(y_true_oof)
+    y_prob = np.asarray(y_prob_oof)
+    y_pred = np.asarray(y_pred_oof)
+
+    rows = []
+    for metric in metrics:
+        if metric not in metric_registry:
+            raise ValueError(f"Unknown metric: {metric}")
+
+        point = metric_registry[metric](y_true, y_prob, y_pred)
+        ci_low, ci_high = bootstrap_metric_ci(
+            y_true=y_true,
+            y_prob=y_prob,
+            y_pred=y_pred,
+            metric=metric,
+            n_bootstrap=n_bootstrap,
+            rng=rng,
+            pbar=pbar,
+            metric_registry=metric_registry,
+        )
+
+        rows.append(
+            {
+                "Metric": metric.replace("_", " ").title(),
+                "Point Estimate": round(point, 3),
+                "95% CI": f"{ci_low:.3f}-{ci_high:.3f}",
+            }
+        )
+
+    return rows
+
+
+DEFAULT_CI_METRICS = [
+    "precision",
+    "average_precision",
+    "recall",
+    "specificity",
+    "f1",
+    "roc_auc",
+    "brier_score",
+]
+
+
+def build_multimodel_performance_table(
+    y_true_oof,
+    models_dict,
+    metrics=None,
+    n_bootstrap=1000,
+    random_state=222,
+):
+    """
+    One table of point estimates and bootstrap CIs across several models.
+
+    ``models_dict`` maps a display name to ``{"y_prob": ..., "y_pred": ...}``,
+    typically built from ``evaluate_kfold_oof`` output for each model.
+    """
+    rng = np.random.default_rng(random_state)
+    metric_registry = get_metric_registry()
+    metrics = metrics or DEFAULT_CI_METRICS
+
+    total_steps = len(models_dict) * len(metrics) * n_bootstrap
+
+    all_rows = []
+    with tqdm(total=total_steps, desc="Bootstrapping metrics", unit="resample") as pbar:
+        for model_name, data in models_dict.items():
+            rows = evaluate_model_performance(
+                y_true_oof=y_true_oof,
+                y_prob_oof=data["y_prob"],
+                y_pred_oof=data["y_pred"],
+                metrics=metrics,
+                n_bootstrap=n_bootstrap,
+                rng=rng,
+                pbar=pbar,
+                metric_registry=metric_registry,
+            )
+            for r in rows:
+                r["Model"] = model_name
+                all_rows.append(r)
+
+    df = pd.DataFrame(all_rows)
+    return df[["Model", "Metric", "Point Estimate", "95% CI"]]

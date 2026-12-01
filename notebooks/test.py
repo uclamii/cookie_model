@@ -18,7 +18,7 @@ import equiboots as eqb
 adult_x = pd.read_parquet("../data/processed/X.parquet")
 adult_y = pd.read_parquet("../data/processed/y_income.parquet")
 
-from adult_income.functions import find_best_model, mlflow_load_model
+from core.functions import find_best_model, mlflow_load_model
 
 
 def return_best_model(outcome, metric, mlruns_location):

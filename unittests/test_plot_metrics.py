@@ -3,7 +3,7 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from adult_income.functions import PlotMetrics
+from core.functions import PlotMetrics
 
 
 @pytest.fixture

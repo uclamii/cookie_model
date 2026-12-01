@@ -3,7 +3,7 @@ from unittest import mock
 import pandas as pd
 import numpy as np
 
-from adult_income.functions import return_model_metrics
+from core.functions import return_model_metrics
 
 
 @pytest.fixture

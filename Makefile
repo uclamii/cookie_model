@@ -7,7 +7,11 @@ PYTHON_VERSION = 3.11
 PYTHON_INTERPRETER = python
 VENV_DIR = adult_venv
 CONDA_ENV_NAME = adult_conda
-PROJECT_DIRECTORY = adult_income
+
+# Code lives in core/, preprocessing/ and modeling/ at the repository root, so
+# the project directory is wherever this Makefile is.
+MAKEFILE_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+PROJECT_DIRECTORY := $(abspath $(MAKEFILE_DIR))
 
 
 ############################## Training Globals ################################
@@ -16,62 +20,34 @@ PROJECT_DIRECTORY = adult_income
 OUTCOMES = income
 PIPELINES = orig smote under orig_rfe smote_rfe under_rfe
 SCORING = average_precision
-PRETRAINED ?= 0  # 0 if you want to train the models, 1 if calibrate pretrained
+PRETRAINED ?= 0# 0 if you want to train the models, 1 if calibrate pretrained
+
+# Metric used to pick the best model for explanations and predictions.
+# With use_kfold = True in core/config.py, use "K-Fold Average Precision".
+SELECT_METRIC = valid Average Precision
+
+############################## Ablation Globals ################################
+
+# Model(s) and base pipeline(s) re-trained without `ablation_features`
+# (core/config.py). Results go to the "<outcome>_ablation_model" experiment.
+ABLATION_MODELS = cat
+ABLATION_PIPELINES = orig_ablation
 
 ############################# Production Globals ###############################
 
-# Model outcome variable used in production 
-EXPLAN_OUTCOME = income # explainer outcome variable
-PROD_OUTCOME = income # production outcome variable
+# Model outcome variable used in production
+EXPLAN_OUTCOME = income# explainer outcome variable
+PROD_OUTCOME = income# production outcome variable
 
 
 # ------------------------------------------------------------------------------
 # COMMANDS
 # ------------------------------------------------------------------------------
+
+## Interactively set project name, Python version, environments and outcomes
 .PHONY: init_config
 init_config:
-	@CURRENT_DIR=$$(sed -n 's/^PROJECT_DIRECTORY = //p' Makefile); \
-	\
-	read -p "Enter project name: " project_name; \
-	read -p "Enter Python version (e.g., 3.10.12): " python_version; \
-	read -p "Enter Python interpreter (default: python): " python_interpreter; \
-	read -p "Enter virtual environment directory name: " venv_dir; \
-	read -p "Enter conda environment name: " conda_env; \
-	python_interpreter=$${python_interpreter:-python}; \
-	\
-	if [ -d "$$CURRENT_DIR" ] && [ "$$CURRENT_DIR" != "$$project_name" ]; then \
-		mv "$$CURRENT_DIR" "$$project_name"; \
-	fi; \
-	\
-	# Cross-platform sed command (works on both macOS and Linux) \
-	if [ "$$(uname)" = "Darwin" ]; then \
-		sed -i '' \
-			-e "s/^PROJECT_NAME = .*/PROJECT_NAME = $${project_name}/" \
-			-e "s/^PYTHON_VERSION = .*/PYTHON_VERSION = $${python_version}/" \
-			-e "s/^PYTHON_INTERPRETER = .*/PYTHON_INTERPRETER = $${python_interpreter}/" \
-			-e "s/^VENV_DIR = .*/VENV_DIR = $${venv_dir}/" \
-			-e "s/^CONDA_ENV_NAME = .*/CONDA_ENV_NAME = $${conda_env}/" \
-			-e "s|^PROJECT_DIRECTORY = .*|PROJECT_DIRECTORY = $${project_name}|" \
-			Makefile; \
-	else \
-		sed -i \
-			-e "s/^PROJECT_NAME = .*/PROJECT_NAME = $${project_name}/" \
-			-e "s/^PYTHON_VERSION = .*/PYTHON_VERSION = $${python_version}/" \
-			-e "s/^PYTHON_INTERPRETER = .*/PYTHON_INTERPRETER = $${python_interpreter}/" \
-			-e "s/^VENV_DIR = .*/VENV_DIR = $${venv_dir}/" \
-			-e "s/^CONDA_ENV_NAME = .*/CONDA_ENV_NAME = $${conda_env}/" \
-			-e "s|^PROJECT_DIRECTORY = .*|PROJECT_DIRECTORY = $${project_name}|" \
-			Makefile; \
-	fi; \
-	\
-	# Replace project name in Python files and other text files only \
-	if [ "$$(uname)" = "Darwin" ]; then \
-		find "./$$project_name" -type f \( -name "*.py" -o -name "*.txt" -o -name "*.md" -o -name "*.yaml" -o -name "*.json" \) -exec sed -i '' "s/$$CURRENT_DIR/$$project_name/g" {} \;; \
-	else \
-		find "./$$project_name" -type f \( -name "*.py" -o -name "*.txt" -o -name "*.md" -o -name "*.yaml" -o -name "*.json" \) -exec sed -i "s/$$CURRENT_DIR/$$project_name/g" {} \;; \
-	fi; \
-	\
-	echo "Configuration updated successfully. Folder '$$CURRENT_DIR' -> '$$project_name'."
+	$(PYTHON_INTERPRETER) scripts/init_config.py
 
 .PHONY: check_vars
 check_vars:
@@ -85,10 +61,12 @@ check_vars:
 	@echo " - OUTCOMES"
 	@echo " - PIPELINES"
 	@echo " - SCORING"
+	@echo " - SELECT_METRIC"
 	@echo " - EXPLAN_OUTCOME"
 	@echo " - PROD_OUTCOME"
 	@echo ""
-	@echo "Once you've replaced the dummy values, you can run your full pipeline commands safely."
+	@echo "Also review the Training Settings block in core/config.py"
+	@echo "(stratify_cols, use_kfold, calibrate, optimize_threshold, ablation_features)."
 
 ## Set up python interpreter environment
 create_conda_env:
@@ -97,29 +75,44 @@ create_conda_env:
 ## Activate the conda environment
 activate_conda_env:
 	@echo "Run 'conda activate $(CONDA_ENV_NAME)' to activate the conda environment"
-	
-# Target to create a virtual environment
+
+## Create a virtual environment
 create_venv:
-	# Create the virtual environment using the specified Python version
 	$(PYTHON_INTERPRETER) -m venv $(VENV_DIR)
 	@echo "Virtual environment created with $(PYTHON_INTERPRETER)$(PYTHON_VERSION)"
 
-# Target to activate the virtual environment (Unix-based systems)
+## Print how to activate the virtual environment
 activate_venv:
 	@echo "Run 'conda deactivate' to deactivate the $(CONDA_ENV_NAME) conda environment"
 	@echo "Run 'source $(VENV_DIR)/bin/activate' to activate the virtual environment"
 
-# Target to clean the virtual environment
+## Remove the virtual environment
 clean_venv:
 	rm -rf $(VENV_DIR)
 	@echo "Virtual environment removed"
+
+## Create folders and the virtual environment in one step
+.PHONY: setup_dir_venv
+setup_dir_venv: create_folders create_conda_env create_venv activate_venv
 
 ## Install Python Dependencies
 .PHONY: requirements
 requirements:
 	$(PYTHON_INTERPRETER) -m pip install -U pip
 	$(PYTHON_INTERPRETER) -m pip install -r requirements.txt
-	
+
+## Install development tools (tests, formatting, notebook hooks)
+.PHONY: requirements_dev
+requirements_dev: requirements
+	$(PYTHON_INTERPRETER) -m pip install -r requirements-dev.txt
+	git config core.hooksPath .githooks
+	nbstripout --install --attributes .gitattributes
+	@echo "Notebook outputs will be stripped on commit."
+
+## Run the unit tests
+.PHONY: test
+test:
+	$(PYTHON_INTERPRETER) -m pytest unittests
 
 ## Delete all compiled Python files
 .PHONY: clean
@@ -132,6 +125,7 @@ clean:
 # Instantiate MLFlow                                                            #
 #################################################################################
 
+## Start the MLflow UI on port 5501
 .PHONY: mlflow_ui
 mlflow_ui:
 	mlflow ui --backend-store-uri mlruns --host 0.0.0.0 --port 5501
@@ -139,24 +133,25 @@ mlflow_ui:
 #################################################################################
 # PROJECT RULES                                                                 #
 #################################################################################
-# clean directories
+
+## Remove the whole data/ directory
 clean_dir:
 	@echo "Cleaning directory..."
 	rm -rf data/
 
+## Remove processed data only (keeps data/raw)
+.PHONY: clean_data
+clean_data:
+	find data/processed -type f \( -name "*.parquet" -o -name "*.csv" -o -name "*.txt" \) -delete
 
-# Folder Creation 
-
+## Create the standard folder structure
 .PHONY: create_folders
 create_folders:
 # Create data subdirectories
 	mkdir -p data/external data/interim data/processed data/raw data/processed/inference
-	mkdir -p "$(PROJECT_NAME)/modeling" "$(PROJECT_NAME)/preprocessing"
 	touch data/interim/.gitkeep
 	touch data/processed/.gitkeep
 	touch data/processed/inference/.gitkeep
-	touch "$(PROJECT_NAME)/modeling/__init__.py"
-	touch "$(PROJECT_NAME)/preprocessing/__init__.py"
 
 # Create models subdirectories for each outcome
 	@for outcome in $(OUTCOMES); do \
@@ -189,7 +184,7 @@ feat_gen_training:
 	--stage training \
 	--data-path ./data/processed
 
-
+## Generate data, preprocess it and build features
 preproc_pipeline: data_gen data_prep_preprocessing_training feat_gen_training
 
 ################################################################################
@@ -197,70 +192,54 @@ preproc_pipeline: data_gen data_prep_preprocessing_training feat_gen_training
 ########################## RFE, Imb Learn Models ###############################
 ################################################################################
 
-train_logistic_regression:
+# $(call train_model,<model-type>,<pipelines>)
+# Trains one model type across every outcome and pipeline and tees the log to
+# models/results/<outcome>/<model>_<pipeline>[_prefit].txt
+define train_model
 	@echo "Pretrained is set to: $(PRETRAINED)"
 	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
+		for pipeline in $(2); do \
 			mkdir -p models/results/$$outcome; \
 			"$(PYTHON_INTERPRETER)" $(PROJECT_DIRECTORY)/modeling/train.py \
-				--model-type lr \
+				--model-type $(1) \
 				--pipeline-type "$$pipeline" \
 				--labels-path ./data/processed/y_$$outcome.parquet \
 				--outcome "$$outcome" \
 				--pretrained "$(PRETRAINED)" \
 				--scoring "$(SCORING)" \
-				2>&1 | tee models/results/$$outcome/lr_$$pipeline$$( [ "$(PRETRAINED)" -eq 1 ] && echo "_prefit" ).txt; \
+				2>&1 | tee models/results/$$outcome/$(1)_$$pipeline$$( [ "$(PRETRAINED)" -eq 1 ] && echo "_prefit" ).txt; \
 		done; \
 	done
+endef
+
+# $(call eval_model,<model-type>,<pipelines>)
+define eval_model
+	@for outcome in $(OUTCOMES); do \
+		for pipeline in $(2); do \
+			mkdir -p models/eval/$$outcome; \
+			$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/evaluation.py \
+			--model-type $(1) \
+			--pipeline-type $$pipeline \
+			--labels-path ./data/processed/y_$$outcome.parquet \
+			--outcome $$outcome \
+			--scoring $(SCORING) 2>&1 | tee models/eval/$$outcome/$(1)_eval_$$pipeline.txt; \
+		done; \
+	done
+endef
+
+train_logistic_regression:
+	$(call train_model,lr,$(PIPELINES))
 
 train_random_forest:
-	@echo "Pretrained is set to: $(PRETRAINED)"
-	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
-			mkdir -p models/results/$$outcome; \
-			"$(PYTHON_INTERPRETER)" $(PROJECT_DIRECTORY)/modeling/train.py \
-				--model-type rf \
-				--pipeline-type "$$pipeline" \
-				--labels-path ./data/processed/y_$$outcome.parquet \
-				--outcome "$$outcome" \
-				--pretrained "$(PRETRAINED)" \
-				--scoring "$(SCORING)" \
-				2>&1 | tee models/results/$$outcome/rf_$$pipeline$$( [ "$(PRETRAINED)" -eq 1 ] && echo "_prefit" ).txt; \
-		done; \
-	done
+	$(call train_model,rf,$(PIPELINES))
 
 train_xgboost:
-	@echo "Pretrained is set to: $(PRETRAINED)"
-	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
-			mkdir -p models/results/$$outcome; \
-			"$(PYTHON_INTERPRETER)" $(PROJECT_DIRECTORY)/modeling/train.py \
-				--model-type xgb \
-				--pipeline-type "$$pipeline" \
-				--labels-path ./data/processed/y_$$outcome.parquet \
-				--outcome "$$outcome" \
-				--pretrained "$(PRETRAINED)" \
-				--scoring "$(SCORING)" \
-				2>&1 | tee models/results/$$outcome/xgb_$$pipeline$$( [ "$(PRETRAINED)" -eq 1 ] && echo "_prefit" ).txt; \
-		done; \
-	done
+	$(call train_model,xgb,$(PIPELINES))
 
 train_catboost:
-	@echo "Pretrained is set to: $(PRETRAINED)"
-	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
-			mkdir -p models/results/$$outcome; \
-			"$(PYTHON_INTERPRETER)" $(PROJECT_DIRECTORY)/modeling/train.py \
-				--model-type cat \
-				--pipeline-type "$$pipeline" \
-				--labels-path ./data/processed/y_$$outcome.parquet \
-				--outcome "$$outcome" \
-				--pretrained "$(PRETRAINED)" \
-				--scoring "$(SCORING)" \
-				2>&1 | tee models/results/$$outcome/cat_$$pipeline$$( [ "$(PRETRAINED)" -eq 1 ] && echo "_prefit" ).txt; \
-		done; \
-	done
+	$(call train_model,cat,$(PIPELINES))
 
+## Train every model type across all outcomes and pipelines
 train_all_models: train_logistic_regression train_random_forest train_xgboost train_catboost
 
 ################################################################################
@@ -268,63 +247,46 @@ train_all_models: train_logistic_regression train_random_forest train_xgboost tr
 ################################################################################
 
 eval_logistic_regression:
-	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
-			$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/evaluation.py \
-			--model-type lr \
-			--pipeline-type $$pipeline \
-			--labels-path ./data/processed/y_$$outcome.parquet \
-			--outcome $$outcome \
-			--scoring $(SCORING) 2>&1 | tee models/eval/$$outcome/lr_eval_$$pipeline.txt; \
-		done; \
-	done
+	$(call eval_model,lr,$(PIPELINES))
 
-# Loop through each outcome for Random Forest
 eval_random_forest:
-	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
-			$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/evaluation.py \
-			--model-type rf \
-			--pipeline-type $$pipeline \
-			--labels-path ./data/processed/y_$$outcome.parquet \
-			--outcome $$outcome \
-			--scoring $(SCORING) 2>&1 | tee models/eval/$$outcome/rf_eval_$$pipeline.txt; \
-		done; \
-	done
+	$(call eval_model,rf,$(PIPELINES))
 
-# Loop through each outcome for XGBoost
 eval_xgboost:
-	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
-			$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/evaluation.py \
-			--model-type xgb \
-			--pipeline-type $$pipeline \
-			--labels-path ./data/processed/y_$$outcome.parquet \
-			--outcome $$outcome \
-			--scoring $(SCORING) 2>&1 | tee models/eval/$$outcome/xgb_eval_$$pipeline.txt; \
-		done; \
-	done
+	$(call eval_model,xgb,$(PIPELINES))
 
-# Loop through each outcome for CatBoost
 eval_catboost:
-	@for outcome in $(OUTCOMES); do \
-		for pipeline in $(PIPELINES); do \
-			$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/evaluation.py \
-			--model-type cat \
-			--pipeline-type $$pipeline \
-			--labels-path ./data/processed/y_$$outcome.parquet \
-			--outcome $$outcome \
-			--scoring $(SCORING) 2>&1 | tee models/eval/$$outcome/cat_eval_$$pipeline.txt; \
-		done; \
-	done
+	$(call eval_model,cat,$(PIPELINES))
 
+## Evaluate every trained model
 eval_all_models: eval_logistic_regression eval_random_forest eval_xgboost eval_catboost
 
 ################################################################################
 ################### Train and Evaluate All Models Pipeline #####################
 ################################################################################
 
+## Train and evaluate all models
 train_eval_pipeline: train_all_models eval_all_models
+
+## Run preprocessing, training and evaluation end to end
+.PHONY: preproc_train_eval
+preproc_train_eval: preproc_pipeline train_eval_pipeline
+
+################################################################################
+############################# Feature Ablation #################################
+################################################################################
+
+## Retrain/evaluate ABLATION_MODELS without the features in `ablation_features`
+.PHONY: ablation
+ablation:
+	@for model in $(ABLATION_MODELS); do \
+		$(MAKE) --no-print-directory _ablation_one MODEL=$$model; \
+	done
+
+.PHONY: _ablation_one
+_ablation_one:
+	$(call train_model,$(MODEL),$(ABLATION_PIPELINES))
+	$(call eval_model,$(MODEL),$(ABLATION_PIPELINES))
 
 ################################################################################
 #################### Best Model Explainer and Explanations #####################
@@ -334,8 +296,9 @@ train_eval_pipeline: train_all_models eval_all_models
 model_explainer:
 	@for outcome in $(EXPLAN_OUTCOME); do \
 		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/explainer.py \
+			--features-path ./data/processed/X.parquet \
 			--outcome $$outcome \
-			--metric-name "valid Average Precision" \
+			--metric-name "$(SELECT_METRIC)" \
 			--mode max; \
 	done
 
@@ -346,13 +309,14 @@ model_explanations_training:
 			--features-path ./data/processed/X.parquet \
 			--labels-path ./data/processed/y_$$outcome.parquet \
 			--outcome $$outcome \
-			--metric-name "valid Average Precision" \
+			--metric-name "$(SELECT_METRIC)" \
 			--mode max \
 			--top-n 5 \
 			--shap-val-flag 1 \
 			--explanations-path ./data/processed/shap_predictions_$$outcome.csv; \
 	done
 
+## Build the SHAP explainer for the best model and explain the holdout set
 model_explaining_training: model_explainer model_explanations_training
 
 .PHONY: model_explanations_inference
@@ -361,7 +325,7 @@ model_explanations_inference:
 		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/explanations_inference.py \
 			--features-path ./data/processed/inference/X.parquet \
 			--outcome $$outcome \
-			--metric-name "valid Average Precision" \
+			--metric-name "$(SELECT_METRIC)" \
 			--mode max \
 			--top-n 5 \
 			--shap-val-flag 1 \
@@ -382,12 +346,13 @@ data_prep_preprocessing_inference:
 	--data-path ./data/processed
 
 .PHONY: feat_gen_inference
-feat_gen_inference: 
+feat_gen_inference:
 	$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/preprocessing/feat_gen.py \
 	--input-data-file ./data/processed/inference/df_inference_process.parquet \
 	--stage inference \
 	--data-path ./data/processed/inference
 
+## Predict with the best model on data/processed/inference/X.parquet
 .PHONY: predict
 predict:
 	@for outcome in $(PROD_OUTCOME); do \
@@ -395,7 +360,7 @@ predict:
 			--input-data-file data/processed/inference/X.parquet \
 			--predictions-path ./data/processed/inference/predictions_$$outcome.csv \
 			--outcome $$outcome \
-			--metric-name "valid Average Precision" \
+			--metric-name "$(SELECT_METRIC)" \
 			--mode max; \
 	done
 
@@ -403,8 +368,11 @@ predict:
 ################################################################################
 ###################### Preprocessing (+) Inference Pipeline ####################
 ################################################################################
+
+## Preprocess and build features for inference data
 .PHONY: preproc_pipeline_inf
 preproc_pipeline_inf: data_prep_preprocessing_inference feat_gen_inference
+
 #################################################################################
 # Self Documenting Commands                                                     #
 #################################################################################
@@ -414,11 +382,12 @@ preproc_pipeline_inf: data_prep_preprocessing_inference feat_gen_inference
 define PRINT_HELP_PYSCRIPT
 import re, sys; \
 lines = '\n'.join([line for line in sys.stdin]); \
-matches = re.findall(r'\n## (.*)\n[\s\S]+?\n([a-zA-Z_-]+):', lines); \
+matches = re.findall(r'\n## (.*)\n(?:(?!## )[^\n]*\n)*?([a-zA-Z_-]+):', lines); \
 print('Available rules:\n'); \
-print('\n'.join(['{:25}{}'.format(*reversed(match)) for match in matches]))
+print('\n'.join(['{:30}{}'.format(*reversed(match)) for match in matches]))
 endef
 export PRINT_HELP_PYSCRIPT
 
+## Show this help
 help:
 	@$(PYTHON_INTERPRETER) -c "${PRINT_HELP_PYSCRIPT}" < $(MAKEFILE_LIST)

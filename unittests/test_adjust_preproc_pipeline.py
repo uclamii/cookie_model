@@ -7,7 +7,7 @@ from sklearn.feature_selection import RFE
 from sklearn.linear_model import LogisticRegression
 from imblearn.over_sampling import SMOTE
 
-from adult_income.functions import adjust_preprocessing_pipeline
+from core.functions import adjust_preprocessing_pipeline
 
 
 # Fixtures

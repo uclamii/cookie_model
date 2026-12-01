@@ -9,19 +9,28 @@ from model_tuner import Model
 # Step 1. Import Configurations and Constants
 ################################################################################
 
-from adult_income.config import (
+from core.config import (
     PROCESSED_DATA_DIR,
     model_definitions,
     rstate,
     pipelines,
     numerical_cols,
     categorical_cols,
+    stratify_cols,
+    stratify_y,
+    use_kfold,
+    calibrate,
+    ablation_features,
 )
-from adult_income.functions import (
+from core.constants import target_outcome
+from core.functions import (
     clean_feature_selection_params,
     mlflow_log_parameters_model,
     adjust_preprocessing_pipeline,
     mlflow_load_model,
+    resolve_pipeline_type,
+    experiment_name_for,
+    drop_features_from_preprocessor,
 )
 
 app = typer.Typer()
@@ -36,9 +45,9 @@ def main(
     # ---- REPLACE DEFAULT PATHS AS APPROPRIATE ---
     model_type: str = "lr",
     pipeline_type: str = "orig",
-    outcome: str = "default_outcome",
+    outcome: str = target_outcome,
     features_path: Path = PROCESSED_DATA_DIR / "X.parquet",
-    labels_path: Path = PROCESSED_DATA_DIR / "y_income.parquet",
+    labels_path: Path = None,  # defaults to PROCESSED_DATA_DIR / y_<outcome>.parquet
     scoring: str = "average_precision",
     pretrained: int = 0,
     # -----------------------------------------
@@ -48,6 +57,9 @@ def main(
     # Step 3. Load Feature and Label Datasets
     ################################################################################
 
+    if labels_path is None:
+        labels_path = PROCESSED_DATA_DIR / f"y_{outcome}.parquet"
+
     X = pd.read_parquet(features_path)  # read in X
     y = pd.read_parquet(labels_path)  # read in y
     y = y.squeeze()  # coerce into a series
@@ -56,11 +68,15 @@ def main(
     # Step 4. Retrieve Model and Pipeline Configurations
     ################################################################################
 
+    # "<base>_ablation" reuses the base pipeline without `ablation_features`
+    base_pipeline_type, ablation = resolve_pipeline_type(pipeline_type)
+    experiment_name = experiment_name_for(outcome, ablation)
+
     clc = model_definitions[model_type]["clc"]
     estimator_name = model_definitions[model_type]["estimator_name"]
-    pipeline_steps = pipelines[pipeline_type]["pipeline"]
-    sampler = pipelines[pipeline_type]["sampler"]
-    feature_selection = pipelines[pipeline_type]["feature_selection"]
+    pipeline_steps = pipelines[base_pipeline_type]["pipeline"]
+    sampler = pipelines[base_pipeline_type]["sampler"]
+    feature_selection = pipelines[base_pipeline_type]["feature_selection"]
 
     # Set the parameters
     tuned_parameters = model_definitions[model_type]["tuned_parameters"]
@@ -87,6 +103,14 @@ def main(
         sampler=sampler,
     )
 
+    # Step 5c. For ablation runs, drop the ablated features from the preprocessor
+
+    if ablation:
+        print(f"Ablation run: excluding {ablation_features}")
+        pipeline_steps = drop_features_from_preprocessor(
+            pipeline_steps, ablation_features
+        )
+
     ################################################################################
     # Step 6. Printing Outcome
     ################################################################################
@@ -109,7 +133,7 @@ def main(
 
         print("Loading Pretrained Model...")
         model = mlflow_load_model(
-            experiment_name=f"{outcome}_model",
+            experiment_name=experiment_name,
             run_name=f"{estimator_name}_{pipeline_type}_training",
             model_name=f"{estimator_name}_{outcome}",
         )
@@ -120,17 +144,17 @@ def main(
             name=estimator_name,
             model_type="classification",
             estimator_name=estimator_name,
-            calibrate=True,
+            calibrate=calibrate,
             estimator=clc,
-            kfold=False,
+            kfold=use_kfold,
             grid=tuned_parameters,
             n_jobs=5,
             randomized_grid=randomized_grid,
             n_iter=n_iter,
             scoring=[scoring],
             random_state=rstate,
-            stratify_cols=["race"],
-            stratify_y=True,
+            stratify_cols=stratify_cols or None,
+            stratify_y=stratify_y,
             boost_early=early_stop,
             imbalance_sampler=sampler,
             feature_selection=feature_selection,
@@ -142,12 +166,20 @@ def main(
 
         model.grid_search_param_tuning(X, y, f1_beta_tune=True, betas=[1])
 
-        ################################################################################
-        # Step 9. Extract Training, Validation, and Test Splits
-        ################################################################################
+    ################################################################################
+    # Step 9. Extract Training, Validation, and Test Splits
+    ################################################################################
+    # With k-fold CV there is no held-out split: the model is fit and scored on
+    # the full data using cross-validation.
 
-    X_train, y_train = model.get_train_data(X, y)
-    X_valid, y_valid = model.get_valid_data(X, y)
+    if use_kfold:
+        X_train, y_train = X, y
+        X_valid, y_valid = X, y
+        X_test, y_test = None, None
+    else:
+        X_train, y_train = model.get_train_data(X, y)
+        X_valid, y_valid = model.get_valid_data(X, y)
+        X_test, y_test = model.get_test_data(X, y)
 
     ################################################################################
     # Step 10. Train the Model
@@ -182,23 +214,36 @@ def main(
     # model.calibration_method = "isotonic"
 
     if model.calibrate:
-        model.calibrateModel(X, y, score=scoring)
+        model.calibrateModel(X, y, score=scoring, f1_beta_tune=True)
 
     ################################################################################
     # Step 12. See Results in Terminal and Store Model in MLFlow
     ################################################################################
 
-    # see the results printed to the terminal for reference
-    model.return_metrics(
-        X=X_valid,
-        y=y_valid,
-        optimal_threshold=True,
-        print_threshold=True,
-        model_metrics=True,
-    )
+    # Print train, validation and test metrics so overfitting is visible in the
+    # tee'd logs under models/results/
+    if use_kfold:
+        splits = {"K-Fold": (X, y)}
+    else:
+        splits = {
+            "Training": (X_train, y_train),
+            "Validation": (X_valid, y_valid),
+            "Test": (X_test, y_test),
+        }
+
+    for split_name, (X_split, y_split) in splits.items():
+        print(f"\n{'=' * 60}\n{split_name} Results\n{'=' * 60}")
+        model.return_metrics(
+            X=X_split,
+            y=y_split,
+            optimal_threshold=True,
+            print_threshold=True,
+            model_metrics=True,
+        )
+
     if pretrained:
         mlflow_log_parameters_model(
-            experiment_name=f"{outcome}_model",
+            experiment_name=experiment_name,
             run_name=f"{estimator_name}_{pipeline_type}_training",
             model_name=f"{estimator_name}_{outcome}",
             model=model,
@@ -208,9 +253,9 @@ def main(
         mlflow_log_parameters_model(
             model_type=model_type,
             n_iter=n_iter,
-            kfold=False,
+            kfold=use_kfold,
             outcome=outcome,
-            experiment_name=f"{outcome}_model",
+            experiment_name=experiment_name,
             run_name=f"{estimator_name}_{pipeline_type}_training",
             model_name=f"{estimator_name}_{outcome}",
             model=model,

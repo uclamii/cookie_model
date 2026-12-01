@@ -1,5 +1,5 @@
 from unittest.mock import patch, MagicMock
-from adult_income.functions import mlflow_log_parameters_model
+from core.functions import mlflow_log_parameters_model
 
 
 def test_mlflow_log_parameters_model():
@@ -24,7 +24,7 @@ def test_mlflow_log_parameters_model():
             return_value=MagicMock(experiment_id="123"),
         ),
         patch("mlflow.set_experiment"),
-        patch("adult_income.functions.get_run_id_by_name", return_value="test_run_id"),
+        patch("core.functions.get_run_id_by_name", return_value="test_run_id"),
     ):
         mlflow_log_parameters_model(
             model_type,

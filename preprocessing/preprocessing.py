@@ -9,7 +9,7 @@ from model_tuner.pickleObjects import dumpObjects
 
 ################################################################################
 
-from adult_income.constants import (
+from core.constants import (
     var_index,
     preproc_run_name,
     exp_artifact_name,
@@ -19,7 +19,7 @@ from adult_income.constants import (
 )
 
 # import all user-defined functions and constants
-from adult_income.functions import (
+from core.functions import (
     mlflow_dumpArtifact,
     mlflow_loadArtifact,
     safe_to_numeric,
