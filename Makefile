@@ -4,9 +4,18 @@
 # ------------------------------------------------------------------------------
 PROJECT_NAME = adult_income
 PYTHON_VERSION = 3.11
-PYTHON_INTERPRETER = python
+PYTHON_INTERPRETER = python3
 VENV_DIR = adult_venv
 CONDA_ENV_NAME = adult_conda
+
+# The venv is built from the conda env's Python (conda supplies the exact
+# Python version, the venv holds the packages). Once the venv exists, every
+# target runs with the venv's Python, so no activation is needed and
+# `make test` works even without a system `python`. Before the venv exists,
+# targets fall back to PYTHON_INTERPRETER.
+CONDA ?= $(or $(CONDA_EXE),conda)
+VENV_PYTHON := $(abspath $(VENV_DIR))/bin/python
+PY = $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),$(PYTHON_INTERPRETER))
 
 # Code lives in core/, preprocessing/ and modeling/ at the repository root, so
 # the project directory is wherever this Makefile is.
@@ -47,7 +56,7 @@ PROD_OUTCOME = income# production outcome variable
 ## Interactively set project name, Python version, environments and outcomes
 .PHONY: init_config
 init_config:
-	$(PYTHON_INTERPRETER) scripts/init_config.py
+	$(PY) scripts/init_config.py
 
 .PHONY: check_vars
 check_vars:
@@ -68,51 +77,74 @@ check_vars:
 	@echo "Also review the Training Settings block in core/config.py"
 	@echo "(stratify_cols, use_kfold, calibrate, optimize_threshold, ablation_features)."
 
-## Set up python interpreter environment
+## Create the conda env at PYTHON_VERSION (skipped if it already exists)
+.PHONY: create_conda_env
 create_conda_env:
-	@echo "Run 'conda create -n $(CONDA_ENV_NAME) python=$(PYTHON_VERSION)' to create conda environment"
+	@if $(CONDA) env list | awk '{print $$1}' | grep -qx "$(CONDA_ENV_NAME)"; then \
+		echo "Conda env '$(CONDA_ENV_NAME)' already exists."; \
+	else \
+		echo "Creating conda env '$(CONDA_ENV_NAME)' with Python $(PYTHON_VERSION)..."; \
+		$(CONDA) create -y -n $(CONDA_ENV_NAME) python=$(PYTHON_VERSION); \
+	fi
 
-## Activate the conda environment
+## Print how to activate the conda environment
 activate_conda_env:
 	@echo "Run 'conda activate $(CONDA_ENV_NAME)' to activate the conda environment"
 
-## Create a virtual environment
-create_venv:
-	$(PYTHON_INTERPRETER) -m venv $(VENV_DIR)
-	@echo "Virtual environment created with $(PYTHON_INTERPRETER)$(PYTHON_VERSION)"
+## Create VENV_DIR from the conda env's Python (skipped if it already exists)
+.PHONY: create_venv
+create_venv: create_conda_env
+	@if [ -x "$(VENV_PYTHON)" ]; then \
+		echo "Virtual environment '$(VENV_DIR)' already exists ($$($(VENV_PYTHON) --version))."; \
+	else \
+		CONDA_PY=$$($(CONDA) run -n $(CONDA_ENV_NAME) python -c "import sys; print(sys.executable)" | tail -n 1); \
+		echo "Creating '$(VENV_DIR)' from $$CONDA_PY"; \
+		"$$CONDA_PY" -m venv "$(VENV_DIR)" && \
+		echo "Virtual environment created: $$($(VENV_PYTHON) --version)"; \
+	fi
 
 ## Print how to activate the virtual environment
 activate_venv:
-	@echo "Run 'conda deactivate' to deactivate the $(CONDA_ENV_NAME) conda environment"
-	@echo "Run 'source $(VENV_DIR)/bin/activate' to activate the virtual environment"
+	@echo "Run 'conda deactivate' to leave any active conda env, then"
+	@echo "    source $(VENV_DIR)/bin/activate"
+	@echo "(Make targets already use $(VENV_DIR) without activating it.)"
 
 ## Remove the virtual environment
 clean_venv:
 	rm -rf $(VENV_DIR)
 	@echo "Virtual environment removed"
 
-## Create folders and the virtual environment in one step
+## Folders + conda env + venv + all requirements, in one step
 .PHONY: setup_dir_venv
-setup_dir_venv: create_folders create_conda_env create_venv activate_venv
+setup_dir_venv: create_folders create_venv
+	$(MAKE) --no-print-directory requirements_dev
+	@echo ""
+	@echo "Setup complete. Run 'make test' to check, or activate with:"
+	@echo "    source $(VENV_DIR)/bin/activate"
+
+## Delete the venv and rebuild it from scratch (clean install)
+.PHONY: fresh_venv
+fresh_venv: clean_venv
+	$(MAKE) --no-print-directory setup_dir_venv
 
 ## Install Python Dependencies
 .PHONY: requirements
 requirements:
-	$(PYTHON_INTERPRETER) -m pip install -U pip
-	$(PYTHON_INTERPRETER) -m pip install -r requirements.txt
+	$(PY) -m pip install -U pip
+	$(PY) -m pip install -r requirements.txt
 
 ## Install development tools (tests, formatting, notebook hooks)
 .PHONY: requirements_dev
 requirements_dev: requirements
-	$(PYTHON_INTERPRETER) -m pip install -r requirements-dev.txt
+	$(PY) -m pip install -r requirements-dev.txt
 	git config core.hooksPath .githooks
-	nbstripout --install --attributes .gitattributes
+	$(PY) -m nbstripout --install --attributes .gitattributes
 	@echo "Notebook outputs will be stripped on commit."
 
 ## Run the unit tests
 .PHONY: test
 test:
-	$(PYTHON_INTERPRETER) -m pytest unittests
+	$(PY) -m pytest unittests
 
 ## Delete all compiled Python files
 .PHONY: clean
@@ -128,7 +160,7 @@ clean:
 ## Start the MLflow UI on port 5501
 .PHONY: mlflow_ui
 mlflow_ui:
-	mlflow ui --backend-store-uri mlruns --host 0.0.0.0 --port 5501
+	$(PY) -m mlflow ui --backend-store-uri mlruns --host 0.0.0.0 --port 5501
 
 #################################################################################
 # PROJECT RULES                                                                 #
@@ -166,12 +198,12 @@ create_folders:
 
 .PHONY: data_gen
 data_gen:
-	$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/preprocessing/data_gen.py \
+	$(PY) $(PROJECT_DIRECTORY)/preprocessing/data_gen.py \
 		--output-data-file ./data/raw/df.parquet
 
 .PHONY: data_prep_preprocessing_training
 data_prep_preprocessing_training:
-	$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/preprocessing/preprocessing.py \
+	$(PY) $(PROJECT_DIRECTORY)/preprocessing/preprocessing.py \
 	--input-data-file ./data/raw/df.parquet \
 	--output-data-file ./data/processed/df_sans_zero_missing.parquet \
 	--stage training \
@@ -179,7 +211,7 @@ data_prep_preprocessing_training:
 
 .PHONY: feat_gen_training
 feat_gen_training:
-	$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/preprocessing/feat_gen.py \
+	$(PY) $(PROJECT_DIRECTORY)/preprocessing/feat_gen.py \
 	--input-data-file ./data/processed/df_sans_zero_missing.parquet \
 	--stage training \
 	--data-path ./data/processed
@@ -200,7 +232,7 @@ define train_model
 	@for outcome in $(OUTCOMES); do \
 		for pipeline in $(2); do \
 			mkdir -p models/results/$$outcome; \
-			"$(PYTHON_INTERPRETER)" $(PROJECT_DIRECTORY)/modeling/train.py \
+			"$(PY)" $(PROJECT_DIRECTORY)/modeling/train.py \
 				--model-type $(1) \
 				--pipeline-type "$$pipeline" \
 				--labels-path ./data/processed/y_$$outcome.parquet \
@@ -217,7 +249,7 @@ define eval_model
 	@for outcome in $(OUTCOMES); do \
 		for pipeline in $(2); do \
 			mkdir -p models/eval/$$outcome; \
-			$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/evaluation.py \
+			$(PY) $(PROJECT_DIRECTORY)/modeling/evaluation.py \
 			--model-type $(1) \
 			--pipeline-type $$pipeline \
 			--labels-path ./data/processed/y_$$outcome.parquet \
@@ -295,7 +327,7 @@ _ablation_one:
 .PHONY: model_explainer
 model_explainer:
 	@for outcome in $(EXPLAN_OUTCOME); do \
-		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/explainer.py \
+		$(PY) $(PROJECT_DIRECTORY)/modeling/explainer.py \
 			--features-path ./data/processed/X.parquet \
 			--outcome $$outcome \
 			--metric-name "$(SELECT_METRIC)" \
@@ -305,7 +337,7 @@ model_explainer:
 .PHONY: model_explanations_training
 model_explanations_training:
 	@for outcome in $(EXPLAN_OUTCOME); do \
-		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/explanations_training.py \
+		$(PY) $(PROJECT_DIRECTORY)/modeling/explanations_training.py \
 			--features-path ./data/processed/X.parquet \
 			--labels-path ./data/processed/y_$$outcome.parquet \
 			--outcome $$outcome \
@@ -322,7 +354,7 @@ model_explaining_training: model_explainer model_explanations_training
 .PHONY: model_explanations_inference
 model_explanations_inference:
 	@for outcome in $(EXPLAN_OUTCOME); do \
-		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/explanations_inference.py \
+		$(PY) $(PROJECT_DIRECTORY)/modeling/explanations_inference.py \
 			--features-path ./data/processed/inference/X.parquet \
 			--outcome $$outcome \
 			--metric-name "$(SELECT_METRIC)" \
@@ -339,7 +371,7 @@ model_explanations_inference:
 
 .PHONY: data_prep_preprocessing_inference
 data_prep_preprocessing_inference:
-	$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/preprocessing/preprocessing.py \
+	$(PY) $(PROJECT_DIRECTORY)/preprocessing/preprocessing.py \
 	--input-data-file ./data/raw/df.parquet \
 	--output-data-file ./data/processed/inference/df_inference_process.parquet \
 	--stage inference \
@@ -347,7 +379,7 @@ data_prep_preprocessing_inference:
 
 .PHONY: feat_gen_inference
 feat_gen_inference:
-	$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/preprocessing/feat_gen.py \
+	$(PY) $(PROJECT_DIRECTORY)/preprocessing/feat_gen.py \
 	--input-data-file ./data/processed/inference/df_inference_process.parquet \
 	--stage inference \
 	--data-path ./data/processed/inference
@@ -356,7 +388,7 @@ feat_gen_inference:
 .PHONY: predict
 predict:
 	@for outcome in $(PROD_OUTCOME); do \
-		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/predict.py \
+		$(PY) $(PROJECT_DIRECTORY)/modeling/predict.py \
 			--input-data-file data/processed/inference/X.parquet \
 			--predictions-path ./data/processed/inference/predictions_$$outcome.csv \
 			--outcome $$outcome \
@@ -390,4 +422,4 @@ export PRINT_HELP_PYSCRIPT
 
 ## Show this help
 help:
-	@$(PYTHON_INTERPRETER) -c "${PRINT_HELP_PYSCRIPT}" < $(MAKEFILE_LIST)
+	@$(PY) -c "${PRINT_HELP_PYSCRIPT}" < $(MAKEFILE_LIST)

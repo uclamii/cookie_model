@@ -66,14 +66,25 @@ This repository provides a reusable, cookie-cutter-style template for developing
 Supported Python versions: **3.11 and 3.12**. (The pinned CatBoost/XGBoost
 stack does not build on 3.13 yet.)
 
+Requires conda (Miniconda or Anaconda) on your PATH. Works on Linux, macOS
+and WSL.
+
 ```bash
 make init_config        # set project name, Python version, env names, outcome(s)
-make setup_dir_venv     # create folders, print conda command, create venv
-source <venv>/bin/activate
-make requirements       # runtime dependencies (installs this repo with -e .)
-make requirements_dev   # pytest, black, nbstripout + git hooks
+make setup_dir_venv     # folders + conda env + venv + all requirements
 make test               # run the unit tests
 ```
+
+`setup_dir_venv` creates the conda env `CONDA_ENV_NAME` at `PYTHON_VERSION`
+(if it doesn't exist), builds `VENV_DIR` from that env's Python, and installs
+`requirements.txt` and `requirements-dev.txt` into the venv. Conda only
+supplies the Python version; packages live in the venv. Every Make target then
+uses the venv's Python directly, so nothing needs to be activated. To work in
+a shell, run `source <VENV_DIR>/bin/activate`.
+
+`make fresh_venv` deletes the venv and rebuilds it from scratch (the conda env
+is reused). If `make` can't find conda, run it as
+`make setup_dir_venv CONDA=/path/to/conda`.
 
 `setup.py` already makes `core`, `preprocessing` and `modeling` importable, so
 scripts can be run from the repository root with `python modeling/train.py ...`
