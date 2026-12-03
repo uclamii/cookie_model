@@ -3,7 +3,7 @@
 # GLOBALS
 # ------------------------------------------------------------------------------
 PROJECT_NAME = adult_income
-PYTHON_VERSION = 3.11
+PYTHON_VERSION = 3.12
 PYTHON_INTERPRETER = python3
 VENV_DIR = adult_venv
 CONDA_ENV_NAME = adult_conda
@@ -97,7 +97,11 @@ create_venv: create_conda_env
 	@if [ -x "$(VENV_PYTHON)" ]; then \
 		echo "Virtual environment '$(VENV_DIR)' already exists ($$($(VENV_PYTHON) --version))."; \
 	else \
-		CONDA_PY=$$($(CONDA) run -n $(CONDA_ENV_NAME) python -c "import sys; print(sys.executable)" | tail -n 1); \
+		CONDA_PY="$$($(CONDA) info --base)/envs/$(CONDA_ENV_NAME)/bin/python"; \
+		if [ ! -x "$$CONDA_PY" ]; then \
+			echo "ERROR: could not find Python for conda env '$(CONDA_ENV_NAME)' at $$CONDA_PY"; \
+			exit 1; \
+		fi; \
 		echo "Creating '$(VENV_DIR)' from $$CONDA_PY"; \
 		"$$CONDA_PY" -m venv "$(VENV_DIR)" && \
 		echo "Virtual environment created: $$($(VENV_PYTHON) --version)"; \
