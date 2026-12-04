@@ -1,4 +1,0 @@
-black
-nbstripout
-pytest
-pytest-cov
